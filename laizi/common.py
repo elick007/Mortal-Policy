@@ -1,0 +1,107 @@
+# coding=utf-8
+"""Shared utilities, parameter counting, optimizer groups, and TCP IPC helpers."""
+from functools import partial
+from io import BytesIO
+import socket
+import struct
+import time
+from typing import Tuple
+
+import torch
+from torch import nn
+from tqdm.auto import tqdm as orig_tqdm
+
+tqdm = partial(orig_tqdm, unit="batch", dynamic_ncols=True, ascii=True)
+
+
+def parameter_count(module: nn.Module) -> int:
+    return sum(p.numel() for p in module.parameters() if p.requires_grad)
+
+
+def build_optimizer_param_groups(models, weight_decay: float):
+    decay_params = []
+    no_decay_params = []
+    for model in models:
+        params_dict = {}
+        to_decay = set()
+        for mod_name, mod in model.named_modules():
+            for name, param in mod.named_parameters(prefix=mod_name, recurse=False):
+                if not param.requires_grad:
+                    continue
+                params_dict[name] = param
+                if isinstance(mod, (nn.Linear, nn.Conv1d)) and name.endswith("weight"):
+                    to_decay.add(name)
+        decay_params.extend(params_dict[name] for name in sorted(to_decay))
+        no_decay_params.extend(params_dict[name] for name in sorted(params_dict.keys() - to_decay))
+    return [
+        {"params": decay_params, "weight_decay": weight_decay},
+        {"params": no_decay_params, "weight_decay": 0.0},
+    ]
+
+
+class UnexpectedEOF(Exception):
+    def __init__(self):
+        super().__init__("unexpected EOF")
+
+
+def recv_binary(conn: socket.socket, size: int) -> bytes:
+    assert size > 0
+    ret = bytearray(size)
+    buf = memoryview(ret)
+    while len(buf) > 0:
+        n = conn.recv_into(buf)
+        if n == 0:
+            raise UnexpectedEOF()
+        buf = buf[n:]
+    return bytes(ret)
+
+
+def send_msg(conn: socket.socket, msg, packed: bool = False) -> None:
+    if packed:
+        tx = msg
+    else:
+        buf = BytesIO()
+        torch.save(msg, buf)
+        tx = buf.getbuffer()
+    conn.sendall(struct.pack("<Q", len(tx)))
+    conn.sendall(tx)
+
+
+def recv_msg(conn: socket.socket, map_location=torch.device("cpu")):
+    rx = recv_binary(conn, 8)
+    (size,) = struct.unpack("<Q", rx)
+    rx = recv_binary(conn, size)
+    return torch.load(BytesIO(rx), weights_only=False, map_location=map_location)
+
+
+def drain_remote(remote: Tuple[str, int], poll_interval: float = 2.0) -> str:
+    while True:
+        with socket.socket() as conn:
+            conn.connect(remote)
+            send_msg(conn, {"type": "drain"})
+            msg = recv_msg(conn)
+        if msg["count"] == 0:
+            time.sleep(poll_interval)
+            continue
+        return msg["drain_dir"]
+
+
+def submit_param_remote(
+    remote: Tuple[str, int],
+    brain: nn.Module,
+    policy_net: nn.Module,
+    value_net: nn.Module = None,
+    *,
+    is_idle: bool = False,
+) -> None:
+    payload = {
+        "type": "submit_param",
+        "mortal": {k: v.detach().cpu() for k, v in brain.state_dict().items()},
+        "policy_net": {k: v.detach().cpu() for k, v in policy_net.state_dict().items()},
+        "is_idle": is_idle,
+    }
+    if value_net is not None:
+        payload["value_net"] = {k: v.detach().cpu() for k, v in value_net.state_dict().items()}
+    with socket.socket() as conn:
+        conn.connect(remote)
+        send_msg(conn, payload)

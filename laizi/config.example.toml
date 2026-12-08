@@ -1,0 +1,141 @@
+# Two-Player Laizi Mahjong (mahjong_laizi) Mortal-Policy Configuration
+
+[control]
+version = 4
+online = false
+
+state_file = 'checkpoints/laizi_mortal.pth'
+best_state_file = 'checkpoints/laizi_best.pth'
+tensorboard_dir = 'runs/laizi'
+
+device = 'cuda:0'
+enable_cudnn_benchmark = true
+enable_amp = false
+enable_compile = false
+
+batch_size = 512
+opt_step_every = 1
+
+save_every = 500
+val_every = 500
+val_batches = 25
+test_every = 2000
+submit_every = 500
+old_update_every = 500
+
+[resnet]
+# Default b16c256 (~6.8M params) fits comfortably in 6GB VRAM (e.g. GTX 1660).
+# For larger GPUs (16GB+), you can scale up to conv_channels = 512, num_blocks = 24.
+conv_channels = 256
+num_blocks = 16
+norm = 'GN'
+
+[dataset]
+data_dir = '/root/suphx/laizi_data'
+globs = ['/root/suphx/laizi_data/*.json']
+file_index = 'checkpoints/laizi_file_index.pth'
+# 'post': apply op=58 exchange-three to initial hands before define_que (uses all ~162k rounds)
+# 'filter': drop rounds containing op=58 (uses ~81k non-exchange rounds)
+exchange_mode = 'post'
+val_ratio = 0.05
+seed = 42
+max_files = 0
+file_batch_size = 32
+reserve_ratio = 0.1
+shuffle_buffer_size = 4096
+num_workers = 2
+num_epochs = 1
+skip_single_action = true
+enable_augmentation = false
+augmented_first = false
+
+[policy]
+# Offline phase1 modes: 'awr_value' | 'awr_return' | 'bc'
+offline_mode = 'awr_value'
+awr_beta = 1.0
+awr_clip = 20.0
+value_warmup_steps = 500
+value_coef = 0.5
+detach_value_backbone = false
+
+# Online PPO hyperparameters
+online_advantage_mode = 'duplicate_value'  # 'duplicate_value' | 'value' | 'return'
+entropy_weight = 1e-3
+clip_ratio = 0.2
+dual_clip = 3.0
+
+[optim]
+eps = 1e-8
+betas = [0.9, 0.999]
+weight_decay = 1e-2
+max_grad_norm = 1.0
+
+[optim.scheduler]
+peak = 3e-4
+final = 3e-5
+warm_up_steps = 500
+max_steps = 50000
+
+[train_play.default]
+# Number of games per online rollout iteration (must be even for duplicate-deal pairs)
+games = 256
+parallel_envs = 64
+log_dir = 'runs/laizi_train_play'
+repeats = 1
+explore_rate = 1.0
+
+[test_play]
+games = 200
+parallel_envs = 64
+log_dir = 'runs/laizi_test_play'
+
+[baseline.train]
+# 'heuristic' | 'random' | 'checkpoint'
+type = 'checkpoint'
+fallback = 'heuristic'
+device = 'cuda:0'
+state_file = 'checkpoints/laizi_best.pth'
+
+[baseline.test]
+type = 'heuristic'
+device = 'cuda:0'
+state_file = 'checkpoints/laizi_best.pth'
+
+[online]
+# When in_process = true, train_online.py generates self-play batches directly without TCP server/client.
+# Set in_process = false to use distributed server.py + client.py workers.
+in_process = true
+max_epochs = 0  # 0 = run indefinitely in online mode
+history_window = 20
+enable_compile = false
+
+[online.remote]
+host = '127.0.0.1'
+port = 5010
+
+[online.server]
+buffer_dir = 'runs/laizi_buffer'
+drain_dir = 'runs/laizi_drain'
+capacity = 512
+force_sequential = false
+
+[1v1]
+seed_start = 10000
+games_per_iter = 200
+iters = 5
+parallel_envs = 64
+log_dir = 'runs/laizi_1v1'
+
+[1v1.challenger]
+type = 'checkpoint'
+name = 'mortal_laizi'
+device = 'cuda:0'
+state_file = 'checkpoints/laizi_best.pth'
+enable_amp = false
+
+[1v1.champion]
+type = 'heuristic'
+name = 'heuristic'
+device = 'cuda:0'
+state_file = 'checkpoints/laizi_best.pth'
+enable_amp = false
