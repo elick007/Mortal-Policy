@@ -59,9 +59,8 @@ class MahjongGame(object):
 
         self.history = []
         self.dealer.deal_cards(self.players[self.dealer_id], 1)
-        self.players[self.dealer_id].last_drawn_card_id = (
-            self.players[self.dealer_id].hand[-1].get_card_id()
-        )
+        # Keep dealer's turn-1 last_drawn_card_id unset (None) so channel 159 matches
+        # offline replays, where opening hands are sorted and the 14th tile is unknown.
         state = self.round.get_state(self.players, self.dealer, light=self.light_state)
         self.cur_state = state
         if return_deck:

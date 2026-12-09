@@ -398,6 +398,10 @@ class LaiziFileDatasetsIter(IterableDataset):
         augmented_first: bool = False,
         shuffle: bool = True,
         seed: int = 42,
+        start_pass: int = 0,
+        start_file_idx: int = 0,
+        start_skip_samples: int = 0,
+        return_progress: bool = False,
     ):
         super().__init__()
         self.file_list = list(file_list)
@@ -411,26 +415,61 @@ class LaiziFileDatasetsIter(IterableDataset):
         self.augmented_first = bool(augmented_first)
         self.shuffle = bool(shuffle)
         self.seed = int(seed)
+        self.start_pass = max(0, int(start_pass))
+        self.start_file_idx = max(0, int(start_file_idx))
+        self.start_skip_samples = max(0, int(start_skip_samples))
+        self.return_progress = bool(return_progress)
 
-    def _iter_pass(self, files: List[str], rng: random.Random, augmented: bool) -> Iterable:
+    def total_passes(self) -> int:
+        return self.num_epochs * (2 if self.enable_augmentation else 1)
+
+    def _pass_is_augmented(self, pass_idx: int) -> bool:
+        if not self.enable_augmentation:
+            return False
+        if pass_idx % 2 == 0:
+            return self.augmented_first
+        return not self.augmented_first
+
+    def _build_pass_files(self, pass_idx: int) -> List[str]:
+        files = list(self.file_list)
         if self.shuffle:
-            rng.shuffle(files)
+            pass_rng = random.Random(self.seed + pass_idx * 100003)
+            pass_rng.shuffle(files)
+        return files
 
-        buffer = []
+    def _iter_pass(
+        self,
+        worker_indexed_files: List[Tuple[int, str]],
+        *,
+        worker_id: int,
+        pass_idx: int,
+        augmented: bool,
+        skip_samples: int = 0,
+    ) -> Iterable:
+        buffer: List[Tuple[Tuple[np.ndarray, int, np.ndarray, float, float, float], int]] = []
         non_id_perms = SUIT_PERMUTATIONS[1:]
+        remaining_skip = max(0, int(skip_samples))
 
-        for start_idx in range(0, len(files), self.file_batch_size):
+        for start_idx in range(0, len(worker_indexed_files), self.file_batch_size):
             old_size = len(buffer)
-            chunk = files[start_idx : start_idx + self.file_batch_size]
-            for fp in chunk:
-                perm = rng.choice(non_id_perms) if augmented else (0, 1, 2)
+            chunk = worker_indexed_files[start_idx : start_idx + self.file_batch_size]
+            chunk_first_file_idx = chunk[0][0]
+            chunk_rng = random.Random(
+                self.seed
+                + pass_idx * 100003
+                + worker_id * 10007
+                + chunk_first_file_idx * 31
+            )
+            for _, fp in chunk:
+                perm = chunk_rng.choice(non_id_perms) if augmented else (0, 1, 2)
                 samples = load_samples_from_file(
                     fp,
                     exchange_mode=self.exchange_mode,
                     skip_single_action=self.skip_single_action,
                     suit_perm=perm,
                 )
-                buffer.extend(samples)
+                for s in samples:
+                    buffer.append((s, chunk_first_file_idx))
 
             buf_size = len(buffer)
             if buf_size == 0:
@@ -438,14 +477,47 @@ class LaiziFileDatasetsIter(IterableDataset):
             reserved = int((buf_size - old_size) * self.reserve_ratio) if self.shuffle else 0
             reserved = max(0, min(reserved, buf_size - 1))
             if self.shuffle:
-                rng.shuffle(buffer)
-            yield from buffer[reserved:]
+                chunk_rng.shuffle(buffer)
+            safe_file_idx = min(chunk_start for _, chunk_start in buffer)
+            to_yield = buffer[reserved:]
+            if remaining_skip > 0:
+                if remaining_skip >= len(to_yield):
+                    remaining_skip -= len(to_yield)
+                    to_yield = []
+                else:
+                    to_yield = to_yield[remaining_skip:]
+                    remaining_skip = 0
+            if to_yield:
+                if self.return_progress:
+                    for sample, _ in to_yield:
+                        yield (*sample, worker_id, pass_idx, safe_file_idx)
+                else:
+                    for sample, _ in to_yield:
+                        yield sample
             del buffer[reserved:]
 
         if buffer:
             if self.shuffle:
-                rng.shuffle(buffer)
-            yield from buffer
+                tail_rng = random.Random(
+                    self.seed + pass_idx * 100003 + worker_id * 10007 + 99991
+                )
+                tail_rng.shuffle(buffer)
+            safe_file_idx = min(chunk_start for _, chunk_start in buffer)
+            to_yield = buffer
+            if remaining_skip > 0:
+                if remaining_skip >= len(to_yield):
+                    remaining_skip -= len(to_yield)
+                    to_yield = []
+                else:
+                    to_yield = to_yield[remaining_skip:]
+                    remaining_skip = 0
+            if to_yield:
+                if self.return_progress:
+                    for sample, _ in to_yield:
+                        yield (*sample, worker_id, pass_idx, safe_file_idx)
+                else:
+                    for sample, _ in to_yield:
+                        yield sample
             buffer.clear()
 
     def __iter__(self):
@@ -457,13 +529,26 @@ class LaiziFileDatasetsIter(IterableDataset):
             worker_id = worker_info.id
             num_workers = worker_info.num_workers
 
-        files = self.file_list[worker_id::num_workers]
-        rng = random.Random(self.seed + worker_id * 10007)
-
-        for _ in range(self.num_epochs):
-            yield from self._iter_pass(list(files), rng, augmented=self.augmented_first and self.enable_augmentation)
-            if self.enable_augmentation:
-                yield from self._iter_pass(list(files), rng, augmented=not self.augmented_first)
+        total = self.total_passes()
+        for pass_idx in range(self.start_pass, total):
+            pass_files = self._build_pass_files(pass_idx)
+            pass_start = self.start_file_idx if pass_idx == self.start_pass else 0
+            indexed = list(enumerate(pass_files))[pass_start:]
+            worker_indexed = indexed[worker_id::num_workers]
+            if not worker_indexed:
+                continue
+            worker_skip = 0
+            if pass_idx == self.start_pass and self.start_skip_samples > 0:
+                worker_skip = self.start_skip_samples // num_workers + (
+                    1 if worker_id < (self.start_skip_samples % num_workers) else 0
+                )
+            yield from self._iter_pass(
+                worker_indexed,
+                worker_id=worker_id,
+                pass_idx=pass_idx,
+                augmented=self._pass_is_augmented(pass_idx),
+                skip_samples=worker_skip,
+            )
 
 
 def worker_init_fn(worker_id: int) -> None:

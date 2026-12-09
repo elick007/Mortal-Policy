@@ -28,6 +28,7 @@ from laizi.common import (
     build_optimizer_param_groups,
     drain_remote,
     parameter_count,
+    resolve_device,
     submit_param_remote,
     tqdm,
 )
@@ -61,17 +62,12 @@ def train(cfg: Optional[dict] = None) -> dict:
     save_every = int(ctrl["save_every"])
     test_every = int(ctrl["test_every"])
     submit_every = int(ctrl.get("submit_every", save_every))
-    old_update_every = int(ctrl.get("old_update_every", save_every))
     test_games = int(cfg["test_play"]["games"])
 
     assert save_every % opt_step_every == 0
     assert test_every % save_every == 0
 
-    req_device = ctrl.get("device", "cuda:0")
-    if req_device.startswith("cuda") and not torch.cuda.is_available():
-        logging.warning("CUDA requested but unavailable; falling back to CPU")
-        req_device = "cpu"
-    device = torch.device(req_device)
+    device = resolve_device(ctrl.get("device", "cuda:0"), default="cuda:0")
     torch.backends.cudnn.benchmark = bool(ctrl.get("enable_cudnn_benchmark", False))
     enable_amp = bool(ctrl.get("enable_amp", False)) and device.type == "cuda"
     enable_compile = bool(ctrl.get("enable_compile", False))
@@ -92,9 +88,6 @@ def train(cfg: Optional[dict] = None) -> dict:
     if enable_compile:
         for m in all_models:
             m.compile()
-
-    old_brain = deepcopy(brain).eval()
-    old_policy_net = deepcopy(policy_net).eval()
 
     logging.info(f"version: {version} | in_process={in_process} | adv_mode={adv_mode}")
     logging.info(f"obs shape: {obs_shape(version)}")
@@ -124,26 +117,32 @@ def train(cfg: Optional[dict] = None) -> dict:
     standardizer = RewardStandardizer(shared_stats)
     best_perf = {"avg_score": -1e9, "pair_win_rate": 0.0}
     steps = 0
+    loaded_online_progress = None
 
     if os.path.exists(state_file):
         state = torch.load(state_file, weights_only=False, map_location=device)
         ts = datetime.fromtimestamp(state["timestamp"]).strftime("%Y-%m-%d %H:%M:%S")
         logging.info(f"loaded checkpoint from {state_file} ({ts})")
         brain.load_state_dict(state["mortal"])
-        old_brain.load_state_dict(state["mortal"])
         policy_net.load_state_dict(state["policy_net"])
-        old_policy_net.load_state_dict(state["policy_net"])
         if "value_net" in state:
             value_net.load_state_dict(state["value_net"])
         if state.get("config", {}).get("control", {}).get("online", False):
             optimizer.load_state_dict(state["optimizer"])
             scheduler.load_state_dict(state["scheduler"])
             load_shared_stats_dict(shared_stats, state.get("shared_stats"))
+            loaded_online_progress = state.get("online_progress")
         if "scaler" in state:
             scaler.load_state_dict(state["scaler"])
         best_perf = state.get("best_perf", best_perf)
         if state.get("config", {}).get("control", {}).get("online", False):
             steps = int(state.get("steps", 0))
+
+    if max_train_steps > 0 and steps >= max_train_steps:
+        logging.info(
+            f"checkpoint already at step {steps:,} >= max_steps ({max_train_steps:,}); skipping online training"
+        )
+        return {"steps": steps, "epochs": 0, "state_file": state_file}
 
     remote = (online_cfg["remote"]["host"], int(online_cfg["remote"]["port"]))
     if not in_process:
@@ -151,6 +150,14 @@ def train(cfg: Optional[dict] = None) -> dict:
         logging.info("submitted initial parameters to replay server")
 
     train_player = TrainPlayer(cfg) if in_process else None
+    rollout_epoch = 0
+    if isinstance(loaded_online_progress, dict):
+        rollout_epoch = max(0, int(loaded_online_progress.get("rollout_epoch", 0)))
+        if train_player is not None:
+            if "train_seed" in loaded_online_progress:
+                train_player.train_seed = int(loaded_online_progress["train_seed"])
+            if "repeat_counter" in loaded_online_progress:
+                train_player.repeat_counter = int(loaded_online_progress["repeat_counter"])
     test_player = TestPlayer(cfg)
     writer = SummaryWriter(ctrl["tensorboard_dir"])
     optimizer.zero_grad(set_to_none=True)
@@ -165,10 +172,17 @@ def train(cfg: Optional[dict] = None) -> dict:
     idx = 0
     max_grad_norm = float(optim_cfg.get("max_grad_norm", 0.0))
 
+    saved_at_current_step = True
+
     def save_checkpoint() -> dict:
+        nonlocal saved_at_current_step
         cfg_copy = deepcopy(cfg)
         cfg_copy["control"]["online"] = True
         stats_dict = export_shared_stats_dict(shared_stats, writer=writer, steps=steps)
+        online_progress = {"rollout_epoch": rollout_epoch}
+        if train_player is not None:
+            online_progress["train_seed"] = int(train_player.train_seed)
+            online_progress["repeat_counter"] = int(train_player.repeat_counter)
         ckpt = {
             "mortal": brain.state_dict(),
             "policy_net": policy_net.state_dict(),
@@ -181,22 +195,21 @@ def train(cfg: Optional[dict] = None) -> dict:
             "best_perf": best_perf,
             "config": cfg_copy,
             "shared_stats": stats_dict,
+            "online_progress": online_progress,
         }
         torch.save(ckpt, state_file)
         if not os.path.exists(best_state_file):
             shutil.copy(state_file, best_state_file)
+        saved_at_current_step = True
         return ckpt
 
     epoch_idx = 0
     while True:
+        if max_train_steps > 0 and steps >= max_train_steps:
+            break
         epoch_idx += 1
+        rollout_epoch += 1
         if in_process:
-            # Sync reference policy before rollout
-            old_brain.load_state_dict(brain.state_dict())
-            old_policy_net.load_state_dict(policy_net.state_dict())
-            old_brain.eval()
-            old_policy_net.eval()
-
             sp_stat, file_list = train_player.train_play(brain, policy_net, device)
             brain.train()
             policy_net.train()
@@ -222,7 +235,7 @@ def train(cfg: Optional[dict] = None) -> dict:
             enable_augmentation=ds_cfg.get("enable_augmentation", False),
             augmented_first=ds_cfg.get("augmented_first", False),
             shuffle=True,
-            seed=ds_cfg.get("seed", 42) + epoch_idx,
+            seed=ds_cfg.get("seed", 42) + rollout_epoch,
         )
         num_workers = int(ds_cfg.get("num_workers", 0))
         loader_kwargs = dict(
@@ -239,7 +252,9 @@ def train(cfg: Optional[dict] = None) -> dict:
         pb = tqdm(total=save_every, desc=f"ONLINE-PPO-E{epoch_idx}", initial=steps % save_every)
 
         for batch in data_loader:
-            obs, actions, masks, returns, dup_diffs, _ = batch
+            if max_train_steps > 0 and steps >= max_train_steps:
+                break
+            obs, actions, masks, returns, dup_diffs, behavior_log_probs = batch
             if obs.shape[0] < 2:
                 continue
             obs = obs.to(dtype=torch.float32, device=device, non_blocking=True)
@@ -247,13 +262,9 @@ def train(cfg: Optional[dict] = None) -> dict:
             masks = masks.to(dtype=torch.bool, device=device, non_blocking=True)
             returns = returns.to(dtype=torch.float32, device=device, non_blocking=True)
             dup_diffs = dup_diffs.to(dtype=torch.float32, device=device, non_blocking=True)
+            old_log_prob = behavior_log_probs.to(dtype=torch.float32, device=device, non_blocking=True)
             assert masks[torch.arange(obs.shape[0], device=device), actions].all()
-
-            with torch.no_grad():
-                with torch.autocast(device.type, enabled=enable_amp):
-                    old_logits = old_policy_net.forward_logits(old_brain(obs), masks)
-                    old_dist = Categorical(logits=old_logits.float())
-                    old_log_prob = old_dist.log_prob(actions)
+            assert torch.isfinite(old_log_prob).all() and (old_log_prob <= 1e-5).all()
 
             with torch.autocast(device.type, enabled=enable_amp):
                 phi = brain(obs)
@@ -275,7 +286,7 @@ def train(cfg: Optional[dict] = None) -> dict:
 
                 dist = Categorical(logits=logits.float())
                 new_log_prob = dist.log_prob(actions)
-                ratio = (new_log_prob - old_log_prob).exp()
+                ratio = torch.clamp(new_log_prob - old_log_prob, -20.0, 20.0).exp()
 
                 loss1 = ratio * advantage
                 loss2 = torch.clamp(ratio, 1.0 - clip_ratio, 1.0 + clip_ratio) * advantage
@@ -300,6 +311,7 @@ def train(cfg: Optional[dict] = None) -> dict:
                 stats["loss"] += float(loss.item())
 
             steps += 1
+            saved_at_current_step = False
             idx += 1
             if idx % opt_step_every == 0:
                 if max_grad_norm > 0:
@@ -314,12 +326,6 @@ def train(cfg: Optional[dict] = None) -> dict:
 
             if not in_process and steps % submit_every == 0:
                 submit_param_remote(remote, brain, policy_net, value_net, is_idle=False)
-
-            if not in_process and steps % old_update_every == 0:
-                old_brain.load_state_dict(brain.state_dict())
-                old_policy_net.load_state_dict(policy_net.state_dict())
-                old_brain.eval()
-                old_policy_net.eval()
 
             if steps % save_every == 0:
                 pb.close()
@@ -360,7 +366,8 @@ def train(cfg: Optional[dict] = None) -> dict:
 
             if max_train_steps > 0 and steps >= max_train_steps:
                 pb.close()
-                save_checkpoint()
+                if not saved_at_current_step:
+                    save_checkpoint()
                 break
 
         pb.close()
@@ -371,7 +378,7 @@ def train(cfg: Optional[dict] = None) -> dict:
         if (max_epochs > 0 and epoch_idx >= max_epochs) or (
             max_train_steps > 0 and steps >= max_train_steps
         ):
-            if steps > 0:
+            if steps > 0 and not saved_at_current_step:
                 save_checkpoint()
             break
 

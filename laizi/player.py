@@ -68,6 +68,12 @@ class TrainPlayer:
         self.enable_amp = cfg["control"].get("enable_amp", False)
         self.log_dir = os.path.abspath(tp_cfg["log_dir"])
         self.explore_rate = float(tp_cfg.get("explore_rate", 1.0))
+        if self.explore_rate <= 0.0:
+            logging.warning(
+                "TrainPlayer explore_rate=%.3f <= 0 uses deterministic greedy actions, "
+                "which lacks support on non-greedy actions for PPO importance sampling.",
+                self.explore_rate,
+            )
         self.seed_count = max(1, int(tp_cfg["games"]) // 2)
         self.parallel_envs = int(tp_cfg.get("parallel_envs", 64))
         self.repeats = max(1, int(tp_cfg.get("repeats", 1)))

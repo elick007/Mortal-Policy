@@ -21,7 +21,6 @@ val_every = 500
 val_batches = 25
 test_every = 2000
 submit_every = 500
-old_update_every = 500
 
 [resnet]
 # Default b16c256 (~6.8M params) fits comfortably in 6GB VRAM (e.g. GTX 1660).
@@ -116,7 +115,8 @@ port = 5010
 [online.server]
 buffer_dir = 'runs/laizi_buffer'
 drain_dir = 'runs/laizi_drain'
-capacity = 512
+capacity = 64
+min_drain_shards = 8
 force_sequential = false
 
 [1v1]

@@ -27,6 +27,7 @@ class ServerState:
     buffer_dir: str
     drain_dir: str
     capacity: int
+    min_drain_shards: int
     force_sequential: bool
     dir_lock: Lock
     param_lock: Lock
@@ -36,6 +37,7 @@ class ServerState:
     policy_param: Optional[OrderedDict] = None
     param_version: int = 0
     idle_param_version: int = 0
+    trainer_busy: bool = False
 
 
 class ReplayHandler(BaseRequestHandler):
@@ -44,29 +46,39 @@ class ReplayHandler(BaseRequestHandler):
         msg = recv_msg(self.request)
         match msg["type"]:
             case "get_param":
+                mortal_param = None
+                policy_param = None
+                param_version = 0
+                status = "ok"
                 with S.dir_lock:
-                    overflow = S.buffer_size >= S.capacity
+                    limit = S.min_drain_shards if S.force_sequential else S.capacity
+                    overflow = S.buffer_size >= limit
                     with S.param_lock:
                         has_param = S.mortal_param is not None and S.policy_param is not None
-                if overflow:
-                    send_msg(self.request, {"status": "samples overflow"})
+                        busy = S.force_sequential and S.trainer_busy
+                        if overflow:
+                            status = "samples overflow"
+                        elif not has_param:
+                            status = "empty param"
+                        elif busy:
+                            status = "trainer is busy"
+                        else:
+                            mortal_param = S.mortal_param
+                            policy_param = S.policy_param
+                            param_version = S.param_version
+
+                if status != "ok":
+                    send_msg(self.request, {"status": status})
                     return
-                if not has_param:
-                    send_msg(self.request, {"status": "empty param"})
-                    return
-                client_ver = msg["param_version"]
+
                 buf = BytesIO()
-                with S.param_lock:
-                    if S.force_sequential and S.idle_param_version <= client_ver:
-                        res = {"status": "trainer is busy"}
-                    else:
-                        res = {
-                            "status": "ok",
-                            "mortal": S.mortal_param,
-                            "policy_net": S.policy_param,
-                            "param_version": S.param_version,
-                        }
-                    torch.save(res, buf)
+                res = {
+                    "status": "ok",
+                    "mortal": mortal_param,
+                    "policy_net": policy_param,
+                    "param_version": param_version,
+                }
+                torch.save(res, buf)
                 send_msg(self.request, buf.getbuffer(), packed=True)
 
             case "submit_replay":
@@ -87,6 +99,7 @@ class ReplayHandler(BaseRequestHandler):
                     S.param_version += 1
                     if msg.get("is_idle", False):
                         S.idle_param_version = S.param_version
+                        S.trainer_busy = False
                 send_msg(self.request, {"status": "ok", "param_version": S.param_version})
 
             case "drain":
@@ -95,7 +108,10 @@ class ReplayHandler(BaseRequestHandler):
                     buf_list = os.listdir(S.buffer_dir)
                     raw_count = len(buf_list)
                     S.buffer_size = raw_count
-                    if (not S.force_sequential or raw_count >= S.capacity) and raw_count > 0:
+                    drain_ready = (
+                        raw_count >= S.min_drain_shards if S.force_sequential else raw_count > 0
+                    )
+                    if drain_ready and raw_count > 0:
                         for old_fn in os.listdir(S.drain_dir):
                             os.remove(os.path.join(S.drain_dir, old_fn))
                         for fn in buf_list:
@@ -105,6 +121,8 @@ class ReplayHandler(BaseRequestHandler):
                             )
                         drained_size = raw_count
                         S.buffer_size = 0
+                        with S.param_lock:
+                            S.trainer_busy = True
                         logging.info(f"drained {drained_size} shards to trainer")
                 send_msg(self.request, {"count": drained_size, "drain_dir": S.drain_dir})
 
@@ -135,10 +153,15 @@ def create_server(cfg: Optional[dict] = None) -> ReplayTCPServer:
             shutil.rmtree(d)
         os.makedirs(d, exist_ok=True)
 
+    capacity = max(1, int(srv_cfg["capacity"]))
+    min_drain_shards = max(
+        1, min(int(srv_cfg.get("min_drain_shards", capacity)), capacity)
+    )
     app_state = ServerState(
         buffer_dir=buf_dir,
         drain_dir=drn_dir,
-        capacity=int(srv_cfg["capacity"]),
+        capacity=capacity,
+        min_drain_shards=min_drain_shards,
         force_sequential=bool(srv_cfg.get("force_sequential", False)),
         dir_lock=Lock(),
         param_lock=Lock(),

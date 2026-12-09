@@ -23,7 +23,7 @@ from torch.utils.data import DataLoader
 from torch.utils.tensorboard import SummaryWriter
 
 import laizi.prelude  # noqa: F401
-from laizi.common import build_optimizer_param_groups, parameter_count, tqdm
+from laizi.common import build_optimizer_param_groups, parameter_count, resolve_device, tqdm
 from laizi.config import get_config_path, load_toml
 from laizi.consts import obs_shape
 from laizi.dataset import LaiziFileDatasetsIter, build_or_load_file_index, worker_init_fn
@@ -126,11 +126,7 @@ def train(cfg: Optional[dict] = None) -> dict:
     assert save_every % opt_step_every == 0
     assert test_every % save_every == 0
 
-    req_device = ctrl.get("device", "cuda:0")
-    if req_device.startswith("cuda") and not torch.cuda.is_available():
-        logging.warning("CUDA requested but unavailable; falling back to CPU")
-        req_device = "cpu"
-    device = torch.device(req_device)
+    device = resolve_device(ctrl.get("device", "cuda:0"), default="cuda:0")
     torch.backends.cudnn.benchmark = bool(ctrl.get("enable_cudnn_benchmark", False))
     enable_amp = bool(ctrl.get("enable_amp", False)) and device.type == "cuda"
     enable_compile = bool(ctrl.get("enable_compile", False))
@@ -182,6 +178,7 @@ def train(cfg: Optional[dict] = None) -> dict:
     standardizer = RewardStandardizer(shared_stats)
     best_perf = {"avg_score": -1e9, "pair_win_rate": 0.0}
     steps = 0
+    loaded_data_progress = None
 
     if os.path.exists(state_file):
         state = torch.load(state_file, weights_only=False, map_location=device)
@@ -195,10 +192,17 @@ def train(cfg: Optional[dict] = None) -> dict:
             optimizer.load_state_dict(state["optimizer"])
             scheduler.load_state_dict(state["scheduler"])
             load_shared_stats_dict(shared_stats, state.get("shared_stats"))
+            loaded_data_progress = state.get("data_progress")
         if "scaler" in state:
             scaler.load_state_dict(state["scaler"])
         best_perf = state.get("best_perf", best_perf)
         steps = int(state.get("steps", 0))
+
+    if max_train_steps > 0 and steps >= max_train_steps:
+        logging.info(
+            f"checkpoint already at step {steps:,} >= max_steps ({max_train_steps:,}); skipping offline training"
+        )
+        return {"steps": steps, "state_file": state_file, "best_state_file": best_state_file}
 
     if device.type == "cuda":
         logging.info(f"device: {device} ({torch.cuda.get_device_name(device)})")
@@ -224,18 +228,49 @@ def train(cfg: Optional[dict] = None) -> dict:
     idx = 0
     max_grad_norm = float(optim_cfg.get("max_grad_norm", 0.0))
 
+    ds_seed = int(ds_cfg.get("seed", 42))
+    exchange_mode = ds_cfg.get("exchange_mode", "post")
+    enable_aug = bool(ds_cfg.get("enable_augmentation", False))
+    aug_first = bool(ds_cfg.get("augmented_first", False))
+    start_pass = 0
+    start_file_idx = 0
+    start_skip_samples = 0
+    if isinstance(loaded_data_progress, dict):
+        if (
+            loaded_data_progress.get("file_count") == len(train_files)
+            and loaded_data_progress.get("seed") == ds_seed
+            and loaded_data_progress.get("exchange_mode") == exchange_mode
+            and bool(loaded_data_progress.get("enable_augmentation", False)) == enable_aug
+            and bool(loaded_data_progress.get("augmented_first", False)) == aug_first
+        ):
+            start_pass = max(0, int(loaded_data_progress.get("pass_idx", 0)))
+            start_file_idx = max(0, int(loaded_data_progress.get("file_idx", 0)))
+            start_skip_samples = max(0, int(loaded_data_progress.get("skip_samples", 0)))
+            logging.info(
+                f"resuming offline dataset at pass={start_pass}, file_idx={start_file_idx}, "
+                f"skip_samples={start_skip_samples}"
+            )
+        else:
+            logging.warning(
+                "offline dataset config or file list changed since checkpoint; restarting data stream from pass 0"
+            )
+
     file_data = LaiziFileDatasetsIter(
         train_files,
-        exchange_mode=ds_cfg.get("exchange_mode", "post"),
+        exchange_mode=exchange_mode,
         skip_single_action=ds_cfg.get("skip_single_action", True),
         file_batch_size=ds_cfg.get("file_batch_size", 32),
         reserve_ratio=ds_cfg.get("reserve_ratio", 0.1),
         shuffle_buffer_size=ds_cfg.get("shuffle_buffer_size", 4096),
         num_epochs=ds_cfg.get("num_epochs", 1),
-        enable_augmentation=ds_cfg.get("enable_augmentation", False),
-        augmented_first=ds_cfg.get("augmented_first", False),
+        enable_augmentation=enable_aug,
+        augmented_first=aug_first,
         shuffle=True,
-        seed=ds_cfg.get("seed", 42),
+        seed=ds_seed,
+        start_pass=start_pass,
+        start_file_idx=start_file_idx,
+        start_skip_samples=start_skip_samples,
+        return_progress=True,
     )
     loader_kwargs = dict(
         dataset=file_data,
@@ -251,7 +286,28 @@ def train(cfg: Optional[dict] = None) -> dict:
     data_loader = DataLoader(**loader_kwargs)
     pb = tqdm(total=save_every, desc="OFFLINE-TRAIN", initial=steps % save_every)
 
+    active_workers = max(1, num_workers)
+    worker_pos = {w: (start_pass, start_file_idx) for w in range(active_workers)}
+    watermark = (start_pass, start_file_idx)
+    chunk_sample_counts = {}
+    if start_skip_samples > 0:
+        chunk_sample_counts[watermark] = start_skip_samples
+    saved_at_current_step = True
+
+    def current_data_progress() -> dict:
+        return {
+            "pass_idx": int(watermark[0]),
+            "file_idx": int(watermark[1]),
+            "skip_samples": int(sum(chunk_sample_counts.values())),
+            "file_count": len(train_files),
+            "seed": ds_seed,
+            "exchange_mode": exchange_mode,
+            "enable_augmentation": enable_aug,
+            "augmented_first": aug_first,
+        }
+
     def save_checkpoint() -> dict:
+        nonlocal saved_at_current_step
         stats_dict = export_shared_stats_dict(shared_stats, writer=writer, steps=steps)
         ckpt = {
             "mortal": brain.state_dict(),
@@ -265,14 +321,22 @@ def train(cfg: Optional[dict] = None) -> dict:
             "best_perf": best_perf,
             "config": cfg,
             "shared_stats": stats_dict,
+            "data_progress": current_data_progress(),
         }
         torch.save(ckpt, state_file)
         if not os.path.exists(best_state_file):
             shutil.copy(state_file, best_state_file)
+        saved_at_current_step = True
         return ckpt
 
+    hit_max_steps = False
+    ran_batches = False
     for batch in data_loader:
-        obs, actions, masks, returns, _, _ = batch
+        if max_train_steps > 0 and steps >= max_train_steps:
+            hit_max_steps = True
+            break
+        ran_batches = True
+        obs, actions, masks, returns, _, _, worker_ids, pass_idxs, file_idxs = batch
         obs = obs.to(dtype=torch.float32, device=device, non_blocking=True)
         actions = actions.to(dtype=torch.int64, device=device, non_blocking=True)
         masks = masks.to(dtype=torch.bool, device=device, non_blocking=True)
@@ -318,6 +382,19 @@ def train(cfg: Optional[dict] = None) -> dict:
             stats["top1_acc"] += float((logits.argmax(dim=-1) == actions).float().mean().item())
 
         steps += 1
+        saved_at_current_step = False
+        for w, p, f_idx in zip(worker_ids.tolist(), pass_idxs.tolist(), file_idxs.tolist()):
+            pos = (p, f_idx)
+            if pos > worker_pos.get(w, (0, 0)):
+                worker_pos[w] = pos
+            chunk_sample_counts[pos] = chunk_sample_counts.get(pos, 0) + 1
+        new_watermark = min(worker_pos.values())
+        if new_watermark > watermark:
+            watermark = new_watermark
+            for k in list(chunk_sample_counts):
+                if k < watermark:
+                    del chunk_sample_counts[k]
+
         idx += 1
         if idx % opt_step_every == 0:
             if max_grad_norm > 0:
@@ -394,16 +471,23 @@ def train(cfg: Optional[dict] = None) -> dict:
                     )
 
             if max_train_steps > 0 and steps >= max_train_steps:
+                hit_max_steps = True
                 break
             pb = tqdm(total=save_every, desc="OFFLINE-TRAIN")
 
         if max_train_steps > 0 and steps >= max_train_steps:
+            hit_max_steps = True
             pb.close()
-            save_checkpoint()
+            if not saved_at_current_step:
+                save_checkpoint()
             break
 
     pb.close()
-    if steps > 0 and steps % save_every != 0:
+    if ran_batches and not hit_max_steps:
+        watermark = (file_data.total_passes(), 0)
+        chunk_sample_counts.clear()
+        saved_at_current_step = False
+    if ran_batches and steps > 0 and not saved_at_current_step:
         save_checkpoint()
     writer.close()
     gc.collect()

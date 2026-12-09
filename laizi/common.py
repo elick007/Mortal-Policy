@@ -2,6 +2,7 @@
 """Shared utilities, parameter counting, optimizer groups, and TCP IPC helpers."""
 from functools import partial
 from io import BytesIO
+import logging
 import socket
 import struct
 import time
@@ -16,6 +17,23 @@ tqdm = partial(orig_tqdm, unit="batch", dynamic_ncols=True, ascii=True)
 
 def parameter_count(module: nn.Module) -> int:
     return sum(p.numel() for p in module.parameters() if p.requires_grad)
+
+
+def resolve_device(req_device=None, default: str = "cpu") -> torch.device:
+    """Resolve a requested torch device, falling back to CPU when CUDA is unavailable."""
+    raw = default if req_device is None or req_device == "" else req_device
+    dev = raw if isinstance(raw, torch.device) else torch.device(str(raw).strip().lower())
+    if dev.type == "cuda":
+        if not torch.cuda.is_available():
+            logging.warning(f"CUDA device {dev} requested but unavailable; falling back to CPU")
+            return torch.device("cpu")
+        if dev.index is not None and dev.index >= torch.cuda.device_count():
+            logging.warning(
+                f"CUDA device {dev} out of range (device_count={torch.cuda.device_count()}); "
+                "falling back to CPU"
+            )
+            return torch.device("cpu")
+    return dev
 
 
 def build_optimizer_param_groups(models, weight_decay: float):
@@ -105,3 +123,4 @@ def submit_param_remote(
     with socket.socket() as conn:
         conn.connect(remote)
         send_msg(conn, payload)
+        _ = recv_msg(conn)

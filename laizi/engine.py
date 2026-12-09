@@ -9,6 +9,7 @@ import numpy as np
 import torch
 from torch.distributions import Categorical
 
+from laizi.common import resolve_device
 from laizi.game.DEF import (
     GUI_CARD_ID,
     ActionLabelRange,
@@ -34,7 +35,7 @@ class LaiziMortalEngine:
         name: str = "mortal_laizi",
     ):
         self.engine_type = "mortal_laizi"
-        self.device = device or torch.device("cpu")
+        self.device = resolve_device(device, default="cpu")
         self.brain = brain.to(self.device).eval()
         self.policy_net = policy_net.to(self.device).eval()
         self.version = version
@@ -95,22 +96,31 @@ class LaiziMortalEngine:
 
         phi = self.brain(obs_batch)
         logits = self.policy_net.forward_logits(phi, mask_batch)
-        dist = Categorical(logits=logits.float())
+        logits_f32 = logits.float()
+        dist = Categorical(logits=logits_f32)
+        greedy = logits_f32.argmax(dim=-1)
 
         if self.explore_rate <= 0.0:
-            chosen = logits.argmax(dim=-1)
+            chosen = greedy
+            chosen_logp = torch.zeros_like(chosen, dtype=torch.float32)
         elif self.explore_rate >= 1.0:
             chosen = dist.sample()
+            chosen_logp = dist.log_prob(chosen)
         else:
-            bsz = logits.shape[0]
+            bsz = logits_f32.shape[0]
+            eps = self.explore_rate
             is_greedy = (
-                torch.full((bsz,), 1.0 - self.explore_rate, device=self.device)
+                torch.full((bsz,), 1.0 - eps, device=self.device)
                 .bernoulli()
                 .to(torch.bool)
             )
-            chosen = torch.where(is_greedy, logits.argmax(dim=-1), dist.sample())
+            chosen = torch.where(is_greedy, greedy, dist.sample())
+            policy_logp = dist.log_prob(chosen)
+            log_eps_p = policy_logp + math.log(eps)
+            log_one_minus_eps = torch.full_like(log_eps_p, math.log(1.0 - eps))
+            greedy_behav_logp = torch.logaddexp(log_one_minus_eps, log_eps_p)
+            chosen_logp = torch.where(chosen == greedy, greedy_behav_logp, log_eps_p)
 
-        chosen_logp = dist.log_prob(chosen)
         chosen_list = chosen.tolist()
         logp_list = chosen_logp.tolist()
 
@@ -274,7 +284,7 @@ def load_engine_from_spec(spec_cfg: dict, default_name: str = "baseline"):
                 return load_engine_from_spec({"type": fallback, "name": fallback}, default_name=name)
             raise FileNotFoundError(f"Checkpoint file not found for engine {name!r}: {state_file}")
 
-        device = torch.device(spec_cfg.get("device", "cpu"))
+        device = resolve_device(spec_cfg.get("device"), default="cpu")
         state = torch.load(state_file, weights_only=False, map_location="cpu")
         saved_cfg = state.get("config", {})
         version = saved_cfg.get("control", {}).get("version", 4)

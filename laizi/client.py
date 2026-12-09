@@ -16,7 +16,7 @@ import numpy as np
 import torch
 
 import laizi.prelude  # noqa: F401
-from laizi.common import recv_msg, send_msg
+from laizi.common import recv_msg, resolve_device, send_msg
 from laizi.config import get_config_path, load_toml
 from laizi.model import build_models
 from laizi.player import TrainPlayer
@@ -27,10 +27,7 @@ def run_client(cfg: Optional[dict] = None, max_iters: int = 0) -> None:
         cfg = load_toml(get_config_path())
 
     remote = (cfg["online"]["remote"]["host"], int(cfg["online"]["remote"]["port"]))
-    req_dev = cfg["control"].get("device", "cuda:0")
-    if req_dev.startswith("cuda") and not torch.cuda.is_available():
-        req_dev = "cpu"
-    device = torch.device(req_dev)
+    device = resolve_device(cfg["control"].get("device", "cuda:0"), default="cuda:0")
 
     brain, policy_net, _ = build_models(cfg, device)
     brain.eval()

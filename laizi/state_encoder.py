@@ -136,6 +136,10 @@ def _write_global_actions(
     for actor, act_type, card_id in reversed(action_recorder):
         if act_type not in _GLOBAL_ACT_TYPE_TO_OFFSET:
             continue
+        # Never expose opponent's private PASS opportunities (discard or rob-kong),
+        # while retaining the viewer's own PASS history.
+        if act_type == ActionType.ActionTypePass and actor != viewer_id:
+            continue
         ch = base_ch + offset * 8
         if card_id is not None and 0 <= card_id < NUM_TILES:
             obs[ch, card_id] = 1.0
@@ -456,7 +460,11 @@ class _ReplaySeatState:
         self.is_gonging = False
         self.discard_after_gong = False
         self.passed_hu_fan = -1
-        self.last_drawn_tile = initial_tiles[-1] if (seat == dealer_id and initial_tiles) else None
+        # Opening 14-tile dealer hands in offline replays are sorted (and may undergo
+        # exchange-three), so the 14th dealt tile cannot be recovered. Keep turn-1
+        # focus_tile unset consistently in both offline and online encoding; subsequent
+        # draws populate last_drawn_tile normally.
+        self.last_drawn_tile = None
 
     def apply_exchange_three(self, raw_cards) -> None:
         half = len(raw_cards) // 2
@@ -466,10 +474,6 @@ class _ReplaySeatState:
                 self.hand_counter[tid] -= 1
             else:
                 self.hand_counter[tid] += 1
-        if self.seat == self.dealer_id:
-            # Keep a valid tile as initial drawn marker if needed
-            if self.last_drawn_tile not in self.hand_counter:
-                self.last_drawn_tile = next(iter(self.hand_counter), None)
 
     def define_que(self, suit: int) -> None:
         self.que = suit
