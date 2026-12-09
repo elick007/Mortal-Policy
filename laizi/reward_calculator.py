@@ -1,23 +1,44 @@
 # coding=utf-8
 """Welford running mean/variance standardizer for advantage normalization."""
 import math
-from multiprocessing import Manager
-from typing import Dict, Optional, Tuple
+from threading import Lock
+from typing import Dict, Optional
 
 import numpy as np
 import torch
 from torch import Tensor
 
 
+class _ScalarValue:
+    """Lightweight in-process mutable scalar matching multiprocessing.Manager().Value API."""
+
+    __slots__ = ("value",)
+
+    def __init__(self, value):
+        self.value = value
+
+
 def create_shared_stats(manager=None) -> Dict:
-    if manager is None:
-        manager = Manager()
+    if manager is not None:
+        return {
+            "count": manager.Value("q", 0),
+            "mean": manager.Value("d", 0.0),
+            "M2": manager.Value("d", 0.0),
+            "lock": manager.Lock(),
+        }
     return {
-        "count": manager.Value("q", 0),
-        "mean": manager.Value("d", 0.0),
-        "M2": manager.Value("d", 0.0),
-        "lock": manager.Lock(),
+        "count": _ScalarValue(0),
+        "mean": _ScalarValue(0.0),
+        "M2": _ScalarValue(0.0),
+        "lock": Lock(),
     }
+
+
+def reset_shared_stats(shared_stats: Dict) -> None:
+    with shared_stats["lock"]:
+        shared_stats["count"].value = 0
+        shared_stats["mean"].value = 0.0
+        shared_stats["M2"].value = 0.0
 
 
 def load_shared_stats_dict(shared_stats: Dict, saved: Optional[Dict]) -> None:

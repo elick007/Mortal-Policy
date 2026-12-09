@@ -70,9 +70,18 @@ class LaiziBot:
                 "log_prob": float(log_probs[0]),
             }
         act_type, act_val = decode_action(act_id)
-        if act_val is None and act_type in (ActionType.ActionTypePong, ActionType.ActionTypeGong):
-            if obs[159].sum() > 0:
-                act_val = int(np.argmax(obs[159]))
+        if act_val is None:
+            if act_type in (ActionType.ActionTypePong, ActionType.ActionTypeGong):
+                if obs[159].sum() > 0:
+                    act_val = int(np.argmax(obs[159]))
+            elif act_type == ActionType.ActionTypeConcealedGong and obs.shape[0] > 166:
+                cands = np.flatnonzero(obs[166] > 0.5)
+                if cands.size == 1:
+                    act_val = int(cands[0])
+            elif act_type == ActionType.ActionTypeAddGong and obs.shape[0] > 167:
+                cands = np.flatnonzero(obs[167] > 0.5)
+                if cands.size == 1:
+                    act_val = int(cands[0])
         return act_id, {
             "action_id": act_id,
             "type": ACTION_TYPE_NAMES[act_type],

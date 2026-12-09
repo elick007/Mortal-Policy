@@ -1539,6 +1539,330 @@ class TestLaiziPipeline(unittest.TestCase):
             self.assertEqual(ckpt_on_noop["timestamp"], ts_on1)
             torch.testing.assert_close(ckpt_on_noop["policy_net"]["fc2.weight"], w_on1)
 
+    def test_14_online_adv_modes_per_batch_norm_and_grad_accum(self):
+        """Verify duplicate_value target alignment, stale-stats immunity, and opt_step_every > 1 flushing."""
+        import socket
+        import warnings
+        from laizi.common import recv_msg, send_msg
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            def run_single_shard(sub: str, adv_mode: str, init_ckpt: dict, shard: dict, opt_every: int = 1, max_steps: int = 1):
+                d = os.path.join(tmpdir, sub)
+                os.makedirs(d, exist_ok=True)
+                sf = os.path.join(d, "state.pth")
+                bf = os.path.join(d, "best.pth")
+                torch.save(init_ckpt, sf)
+                cfg = {
+                    "control": {
+                        "version": 4,
+                        "online": True,
+                        "state_file": sf,
+                        "best_state_file": bf,
+                        "tensorboard_dir": os.path.join(d, "tb"),
+                        "device": "cpu",
+                        "enable_cudnn_benchmark": False,
+                        "enable_amp": False,
+                        "enable_compile": False,
+                        "batch_size": 8,
+                        "opt_step_every": opt_every,
+                        "save_every": opt_every * 10,
+                        "test_every": opt_every * 10,
+                        "submit_every": opt_every * 10,
+                        "max_steps": max_steps,
+                    },
+                    "resnet": {"conv_channels": 32, "num_blocks": 1, "norm": "GN"},
+                    "dataset": {
+                        "skip_single_action": True,
+                        "shuffle_buffer_size": 1,
+                        "num_workers": 0,
+                        "num_epochs": 1,
+                        "enable_augmentation": False,
+                        "augmented_first": False,
+                        "seed": 42,
+                    },
+                    "policy": {
+                        "online_advantage_mode": adv_mode,
+                        "entropy_weight": 0.0,
+                        "clip_ratio": 0.2,
+                        "dual_clip": 3.0,
+                        "value_coef": 1.0,
+                        "detach_value_backbone": False,
+                    },
+                    "optim": {
+                        "eps": 1e-8,
+                        "betas": [0.9, 0.999],
+                        "weight_decay": 0.0,
+                        "max_grad_norm": 1.0,
+                        "scheduler": {
+                            "peak": 1e-2,
+                            "final": 1e-2,
+                            "warm_up_steps": 0,
+                            "max_steps": 20,
+                        },
+                    },
+                    "train_play": {
+                        "default": {
+                            "games": 4,
+                            "parallel_envs": 4,
+                            "log_dir": os.path.join(d, "tp"),
+                            "repeats": 1,
+                            "explore_rate": 1.0,
+                        }
+                    },
+                    "test_play": {
+                        "games": 4,
+                        "parallel_envs": 4,
+                        "log_dir": os.path.join(d, "testp"),
+                    },
+                    "baseline": {
+                        "train": {"type": "heuristic", "device": "cpu"},
+                        "test": {"type": "heuristic", "device": "cpu"},
+                    },
+                    "online": {
+                        "in_process": False,
+                        "max_epochs": 1,
+                        "history_window": 5,
+                        "enable_compile": False,
+                        "remote": {"host": "127.0.0.1", "port": 0},
+                        "server": {
+                            "buffer_dir": os.path.join(d, "buf"),
+                            "drain_dir": os.path.join(d, "drn"),
+                            "capacity": 8,
+                            "min_drain_shards": 1,
+                            "force_sequential": False,
+                        },
+                    },
+                }
+                server = create_server(cfg)
+                port = server.server_address[1]
+                cfg["online"]["remote"]["port"] = port
+                srv_t = threading.Thread(target=server.serve_forever, daemon=True)
+                srv_t.start()
+                try:
+                    sp = os.path.join(d, "shard.npz")
+                    np.savez_compressed(sp, **shard)
+                    with open(sp, "rb") as f:
+                        raw = f.read()
+                    with socket.socket() as conn:
+                        conn.connect(("127.0.0.1", port))
+                        send_msg(conn, {"type": "submit_replay", "logs": {"shard.npz": raw}, "param_version": 1})
+                        _ = recv_msg(conn)
+                    torch.manual_seed(101)
+                    with warnings.catch_warnings(record=True) as caught:
+                        warnings.simplefilter("always")
+                        res = train_online(cfg)
+                    lr_warns = [
+                        w for w in caught
+                        if "lr_scheduler.step()" in str(w.message)
+                    ]
+                    self.assertEqual(lr_warns, [], f"Unexpected lr_scheduler warning: {lr_warns}")
+                    return res, torch.load(sf, weights_only=False, map_location="cpu")
+                finally:
+                    server.shutdown()
+                    server.server_close()
+
+            torch.manual_seed(11)
+            init_cfg = {"control": {"version": 4}, "resnet": {"conv_channels": 32, "num_blocks": 1, "norm": "GN"}}
+            b0, p0, v0 = build_models(init_cfg, torch.device("cpu"))
+            b0.eval(); p0.eval(); v0.eval()
+            n_samp = 24
+            rng = np.random.RandomState(11)
+            s_obs = rng.randn(n_samp, OBS_CHANNELS, NUM_TILES).astype(np.float32)
+            s_masks = np.zeros((n_samp, ACTION_SPACE), dtype=bool)
+            s_masks[:, 9:13] = True
+            with torch.no_grad():
+                logits0 = p0.forward_logits(b0(torch.from_numpy(s_obs)), torch.from_numpy(s_masks))
+                dist0 = torch.distributions.Categorical(logits=logits0)
+                s_acts = np.array([9 + (i % 4) for i in range(n_samp)], dtype=np.int64)
+                s_logps = dist0.log_prob(torch.from_numpy(s_acts)).numpy().astype(np.float32)
+
+            # Returns are strongly positive (+10), while dup_diffs are strongly negative (-10)
+            shard = {
+                "obs": s_obs,
+                "actions": s_acts,
+                "masks": s_masks,
+                "returns": np.full(n_samp, 10.0, dtype=np.float32),
+                "duplicate_diffs": np.array([-10.0 if i % 2 == 0 else -8.0 for i in range(n_samp)], dtype=np.float32),
+                "log_probs": s_logps,
+            }
+            base_ckpt = {
+                "mortal": b0.state_dict(),
+                "policy_net": p0.state_dict(),
+                "value_net": v0.state_dict(),
+                "steps": 0,
+                "timestamp": 0.0,
+                "config": {"control": {"online": False}},
+            }
+
+            # 1. duplicate_value fits ValueHead toward dup_diffs (~ -9), while value fits returns (~ +10)
+            _, ckpt_dv = run_single_shard("dv", "duplicate_value", base_ckpt, shard, opt_every=1, max_steps=3)
+            _, ckpt_val = run_single_shard("val", "value", base_ckpt, shard, opt_every=1, max_steps=3)
+            b_dv, _, v_dv = build_models(init_cfg, torch.device("cpu"))
+            b_dv.load_state_dict(ckpt_dv["mortal"]); v_dv.load_state_dict(ckpt_dv["value_net"])
+            b_val, _, v_val = build_models(init_cfg, torch.device("cpu"))
+            b_val.load_state_dict(ckpt_val["mortal"]); v_val.load_state_dict(ckpt_val["value_net"])
+            with torch.no_grad():
+                pred_dv = float(v_dv(b_dv(torch.from_numpy(s_obs))).mean().item())
+                pred_val = float(v_val(b_val(torch.from_numpy(s_obs))).mean().item())
+            self.assertLess(pred_dv, 0.0)
+            self.assertGreater(pred_val, 0.0)
+
+            # 2. Stale shared_stats from an old online checkpoint does NOT poison per-batch PPO advantages
+            shard_var = dict(shard)
+            shard_var["returns"] = np.array([4.0 if i % 2 == 0 else -4.0 for i in range(n_samp)], dtype=np.float32)
+            _, ckpt_seed_on = run_single_shard("seed_on", "value", base_ckpt, shard_var, opt_every=1, max_steps=1)
+            ckpt_clean_stats = dict(ckpt_seed_on)
+            ckpt_clean_stats["steps"] = 0
+            ckpt_clean_stats["shared_stats"] = {"count": 0, "mean": 0.0, "variance": 0.0, "std_dev": 1.0}
+            ckpt_stale_stats = dict(ckpt_seed_on)
+            ckpt_stale_stats["steps"] = 0
+            ckpt_stale_stats["shared_stats"] = {"count": 1_000_000, "mean": 100.0, "variance": 1.0, "std_dev": 1.0}
+            _, ckpt_fresh = run_single_shard("fresh", "value", ckpt_clean_stats, shard_var, opt_every=1, max_steps=1)
+            _, ckpt_stale = run_single_shard("stale", "value", ckpt_stale_stats, shard_var, opt_every=1, max_steps=1)
+            torch.testing.assert_close(
+                ckpt_fresh["policy_net"]["fc2.weight"],
+                ckpt_stale["policy_net"]["fc2.weight"],
+                atol=1e-6,
+                rtol=1e-6,
+            )
+
+            # 3. Gradient accumulation (opt_step_every=2, 3 micro-batches): flushes trailing partial batch & steps scheduler twice
+            res_acc, ckpt_acc = run_single_shard("accum", "value", base_ckpt, shard_var, opt_every=2, max_steps=3)
+            self.assertEqual(res_acc["steps"], 3)
+            # 2 full micro-batches -> 1 opt step + 1 trailing micro-batch flushed -> 2nd opt step
+            self.assertEqual(ckpt_acc["scheduler"]["last_epoch"], 2)
+
+    def test_15_multi_client_isolation_atomic_save_and_bot_kong_value(self):
+        """Verify concurrent clients isolate log_dir/seeds, atomic save, no Manager leak, and bot kong value."""
+        import multiprocessing
+        from laizi.common import atomic_copy_file, atomic_torch_save
+        from laizi.player import TrainPlayer
+        from laizi.reward_calculator import create_shared_stats, reset_shared_stats
+
+        # 1. create_shared_stats must NOT spawn multiprocessing child processes
+        before_children = len(multiprocessing.active_children())
+        ss = create_shared_stats()
+        after_children = len(multiprocessing.active_children())
+        self.assertEqual(before_children, after_children)
+        ss["count"].value = 10
+        ss["mean"].value = 5.0
+        reset_shared_stats(ss)
+        self.assertEqual(ss["count"].value, 0)
+        self.assertEqual(ss["mean"].value, 0.0)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            # 2. Atomic save & copy leave no temp files and write valid checkpoints
+            p1 = os.path.join(tmpdir, "a.pth")
+            p2 = os.path.join(tmpdir, "b.pth")
+            atomic_torch_save({"k": 123}, p1)
+            atomic_copy_file(p1, p2)
+            self.assertEqual(torch.load(p2, weights_only=True)["k"], 123)
+            leftovers = [f for f in os.listdir(tmpdir) if f.startswith(".tmp_")]
+            self.assertEqual(leftovers, [])
+
+            # 3. Concurrent multi-client sampling sharing the same config log_dir must not race or collide seeds
+            shared_tp_dir = os.path.join(tmpdir, "shared_tp")
+            cfg = {
+                "control": {"version": 4, "enable_amp": False, "device": "cpu"},
+                "resnet": {"conv_channels": 32, "num_blocks": 1, "norm": "GN"},
+                "train_play": {
+                    "default": {
+                        "games": 4,
+                        "parallel_envs": 4,
+                        "log_dir": shared_tp_dir,
+                        "repeats": 1,
+                        "explore_rate": 1.0,
+                        "seed_start": 10000,
+                    }
+                },
+                "baseline": {"train": {"type": "heuristic", "device": "cpu"}},
+                "online": {
+                    "history_window": 5,
+                    "enable_compile": False,
+                    "remote": {"host": "127.0.0.1", "port": 0},
+                    "server": {
+                        "buffer_dir": os.path.join(tmpdir, "buf"),
+                        "drain_dir": os.path.join(tmpdir, "drn"),
+                        "capacity": 32,
+                        "min_drain_shards": 2,
+                        "force_sequential": False,
+                    },
+                },
+            }
+            tp_a = TrainPlayer(cfg, randomize_seed=True)
+            tp_b = TrainPlayer(cfg, randomize_seed=True)
+            self.assertNotEqual(tp_a.log_dir, tp_b.log_dir)
+            self.assertNotEqual(tp_a.train_seed, tp_b.train_seed)
+            tp_a.cleanup()
+            tp_b.cleanup()
+
+            server = create_server(cfg)
+            port = server.server_address[1]
+            cfg["online"]["remote"]["port"] = port
+            srv_t = threading.Thread(target=server.serve_forever, daemon=True)
+            srv_t.start()
+            try:
+                b, p, v = build_models(cfg, torch.device("cpu"))
+                submit_param_remote(("127.0.0.1", port), b, p, v, is_idle=True)
+                errs = []
+
+                def worker_fn(wid):
+                    try:
+                        run_client(cfg, max_iters=2, worker_id=wid)
+                    except Exception as ex:
+                        errs.append(ex)
+
+                t1 = threading.Thread(target=worker_fn, args=("w1",))
+                t2 = threading.Thread(target=worker_fn, args=("w2",))
+                t1.start(); t2.start()
+                t1.join(timeout=30.0); t2.join(timeout=30.0)
+                self.assertEqual(errs, [])
+                drained_dir = drain_remote(("127.0.0.1", port))
+                self.assertEqual(len(os.listdir(drained_dir)), 4)
+                # Worker private dirs cleaned up after exit
+                self.assertFalse(os.path.exists(os.path.join(shared_tp_dir, "w1")))
+                self.assertFalse(os.path.exists(os.path.join(shared_tp_dir, "w2")))
+            finally:
+                server.shutdown()
+                server.server_close()
+
+        # 4. LaiziBot.act_on_obs resolves unique concealed/add kong tile ID (and None when >= 2 candidates)
+        class ConstActionEngine:
+            def __init__(self, act_id: int):
+                self.act_id = act_id
+
+            def react_batch(self, obs_list, mask_list):
+                return [self.act_id] * len(obs_list), [-0.1] * len(obs_list)
+
+        bot = LaiziBot.__new__(LaiziBot)
+        mask = np.ones(ACTION_SPACE, dtype=bool)
+
+        obs_1_ankan = np.zeros((OBS_CHANNELS, NUM_TILES), dtype=np.float32)
+        obs_1_ankan[166, 5] = 1.0
+        bot.engine = ConstActionEngine(ActionLabelRange.ACTION_CONCEALED_GONG)
+        _, info = bot.act_on_obs(obs_1_ankan, mask)
+        self.assertEqual(info["type"], "concealed_gong")
+        self.assertEqual(info["value"], 5)
+
+        obs_2_ankan = obs_1_ankan.copy()
+        obs_2_ankan[166, 8] = 1.0
+        _, info = bot.act_on_obs(obs_2_ankan, mask)
+        self.assertEqual(info["type"], "concealed_gong")
+        self.assertIsNone(info["value"])
+
+        obs_1_addkan = np.zeros((OBS_CHANNELS, NUM_TILES), dtype=np.float32)
+        obs_1_addkan[167, 12] = 1.0
+        bot.engine = ConstActionEngine(ActionLabelRange.ACTION_ADD_GONG)
+        _, info = bot.act_on_obs(obs_1_addkan, mask)
+        self.assertEqual(info["type"], "add_gong")
+        self.assertEqual(info["value"], 12)
+
+        obs_2_addkan = obs_1_addkan.copy()
+        obs_2_addkan[167, 14] = 1.0
+        _, info = bot.act_on_obs(obs_2_addkan, mask)
+        self.assertEqual(info["type"], "add_gong")
+        self.assertIsNone(info["value"])
+
 
 if __name__ == "__main__":
     unittest.main()

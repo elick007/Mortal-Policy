@@ -2,7 +2,10 @@
 """TestPlayer and TrainPlayer wrappers for Two-Player Laizi Mahjong."""
 import logging
 import os
+import secrets
 import shutil
+from typing import Optional
+import uuid
 
 import torch
 
@@ -55,7 +58,13 @@ class TestPlayer:
 
 
 class TrainPlayer:
-    def __init__(self, cfg: dict):
+    def __init__(
+        self,
+        cfg: dict,
+        *,
+        worker_id: Optional[str] = None,
+        randomize_seed: bool = False,
+    ):
         self.cfg = cfg
         self.baseline_spec = cfg["baseline"]["train"]
         self.baseline_engine = load_engine_from_spec(self.baseline_spec, default_name="train_baseline")
@@ -66,7 +75,9 @@ class TrainPlayer:
         tp_cfg = cfg["train_play"][profile]
         self.chal_version = cfg["control"].get("version", 4)
         self.enable_amp = cfg["control"].get("enable_amp", False)
-        self.log_dir = os.path.abspath(tp_cfg["log_dir"])
+        self.base_log_dir = os.path.abspath(tp_cfg["log_dir"])
+        self.worker_id = worker_id or f"pid{os.getpid()}_{uuid.uuid4().hex[:8]}"
+        self.log_dir = os.path.join(self.base_log_dir, self.worker_id)
         self.explore_rate = float(tp_cfg.get("explore_rate", 1.0))
         if self.explore_rate <= 0.0:
             logging.warning(
@@ -77,8 +88,16 @@ class TrainPlayer:
         self.seed_count = max(1, int(tp_cfg["games"]) // 2)
         self.parallel_envs = int(tp_cfg.get("parallel_envs", 64))
         self.repeats = max(1, int(tp_cfg.get("repeats", 1)))
-        self.train_seed = int(tp_cfg.get("seed_start", 10_000))
+        base_seed = int(tp_cfg.get("seed_start", 10_000))
+        if randomize_seed:
+            self.train_seed = base_seed + secrets.randbelow(2**30)
+        else:
+            self.train_seed = base_seed
         self.repeat_counter = 0
+
+    def cleanup(self) -> None:
+        if os.path.isdir(self.log_dir):
+            shutil.rmtree(self.log_dir, ignore_errors=True)
 
     def _checkpoint_mtime(self) -> float:
         if self.baseline_spec.get("type") != "checkpoint":

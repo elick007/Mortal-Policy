@@ -3,8 +3,11 @@
 from functools import partial
 from io import BytesIO
 import logging
+import os
+import shutil
 import socket
 import struct
+import tempfile
 import time
 from typing import Tuple
 
@@ -34,6 +37,40 @@ def resolve_device(req_device=None, default: str = "cpu") -> torch.device:
             )
             return torch.device("cpu")
     return dev
+
+
+def atomic_torch_save(obj, path: str) -> None:
+    """Atomically write a PyTorch file via temp file + os.replace in the target directory."""
+    abs_path = os.path.abspath(path)
+    parent = os.path.dirname(abs_path)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(prefix=".tmp_", suffix=".pth", dir=parent or ".")
+    os.close(fd)
+    try:
+        torch.save(obj, tmp_path)
+        os.replace(tmp_path, abs_path)
+    except Exception:
+        if os.path.exists(tmp_path):
+            os.remove(tmp_path)
+        raise
+
+
+def atomic_copy_file(src: str, dst: str) -> None:
+    """Atomically copy `src` to `dst` via temp file + os.replace in the destination directory."""
+    abs_dst = os.path.abspath(dst)
+    parent = os.path.dirname(abs_dst)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(prefix=".tmp_", suffix=".pth", dir=parent or ".")
+    os.close(fd)
+    try:
+        shutil.copyfile(src, tmp_path)
+        os.replace(tmp_path, abs_dst)
+    except Exception:
+        if os.path.exists(tmp_path):
+            os.remove(tmp_path)
+        raise
 
 
 def build_optimizer_param_groups(models, weight_decay: float):

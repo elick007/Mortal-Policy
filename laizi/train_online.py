@@ -25,6 +25,8 @@ from torch.utils.tensorboard import SummaryWriter
 
 import laizi.prelude  # noqa: F401
 from laizi.common import (
+    atomic_copy_file,
+    atomic_torch_save,
     build_optimizer_param_groups,
     drain_remote,
     parameter_count,
@@ -43,6 +45,7 @@ from laizi.reward_calculator import (
     create_shared_stats,
     export_shared_stats_dict,
     load_shared_stats_dict,
+    reset_shared_stats,
 )
 
 
@@ -76,7 +79,7 @@ def train(cfg: Optional[dict] = None) -> dict:
     optim_cfg = cfg["optim"]
     pol_cfg = cfg["policy"]
 
-    adv_mode = pol_cfg.get("online_advantage_mode", "duplicate_value")
+    adv_mode = pol_cfg.get("online_advantage_mode", "value")
     entropy_weight = float(pol_cfg.get("entropy_weight", 1e-3))
     clip_ratio = float(pol_cfg.get("clip_ratio", 0.2))
     dual_clip = float(pol_cfg.get("dual_clip", 3.0))
@@ -169,13 +172,36 @@ def train(cfg: Optional[dict] = None) -> dict:
         "value_loss": 0.0,
         "loss": 0.0,
     }
-    idx = 0
+    stats_batches = 0
+    accum_steps = 0
     max_grad_norm = float(optim_cfg.get("max_grad_norm", 0.0))
 
     saved_at_current_step = True
 
+    def flush_optimizer(scale_factor: float = 1.0) -> None:
+        nonlocal accum_steps
+        if accum_steps == 0:
+            return
+        if scale_factor != 1.0 or max_grad_norm > 0:
+            scaler.unscale_(optimizer)
+        if scale_factor != 1.0:
+            for g in optimizer.param_groups:
+                for p in g["params"]:
+                    if p.grad is not None:
+                        p.grad.mul_(scale_factor)
+        if max_grad_norm > 0:
+            params = chain.from_iterable(g["params"] for g in optimizer.param_groups)
+            clip_grad_norm_(params, max_grad_norm)
+        scaler.step(optimizer)
+        scaler.update()
+        optimizer.zero_grad(set_to_none=True)
+        scheduler.step()
+        accum_steps = 0
+
     def save_checkpoint() -> dict:
         nonlocal saved_at_current_step
+        if accum_steps > 0:
+            flush_optimizer(float(opt_step_every) / float(accum_steps))
         cfg_copy = deepcopy(cfg)
         cfg_copy["control"]["online"] = True
         stats_dict = export_shared_stats_dict(shared_stats, writer=writer, steps=steps)
@@ -197,192 +223,205 @@ def train(cfg: Optional[dict] = None) -> dict:
             "shared_stats": stats_dict,
             "online_progress": online_progress,
         }
-        torch.save(ckpt, state_file)
+        atomic_torch_save(ckpt, state_file)
         if not os.path.exists(best_state_file):
-            shutil.copy(state_file, best_state_file)
+            atomic_copy_file(state_file, best_state_file)
         saved_at_current_step = True
         return ckpt
 
     epoch_idx = 0
-    while True:
-        if max_train_steps > 0 and steps >= max_train_steps:
-            break
-        epoch_idx += 1
-        rollout_epoch += 1
-        if in_process:
-            sp_stat, file_list = train_player.train_play(brain, policy_net, device)
-            brain.train()
-            policy_net.train()
-            value_net.train()
-            logging.info(f"[SELF-PLAY epoch {epoch_idx}] {sp_stat.summary_str()}")
-            writer.add_scalar("self_play/avg_score", sp_stat.avg_score, steps)
-            writer.add_scalar("self_play/pair_win_rate", sp_stat.pair_win_rate, steps)
-        else:
-            dirname = drain_remote(remote)
-            file_list = sorted(os.path.join(dirname, p) for p in os.listdir(dirname))
-            logging.info(f"[DRAIN epoch {epoch_idx}] drained {len(file_list)} rollout shards")
-
-        if not file_list:
-            continue
-
-        file_data = LaiziFileDatasetsIter(
-            file_list,
-            skip_single_action=ds_cfg.get("skip_single_action", True),
-            file_batch_size=max(1, len(file_list)),
-            reserve_ratio=0.0,
-            shuffle_buffer_size=ds_cfg.get("shuffle_buffer_size", 4096),
-            num_epochs=ds_cfg.get("num_epochs", 1),
-            enable_augmentation=ds_cfg.get("enable_augmentation", False),
-            augmented_first=ds_cfg.get("augmented_first", False),
-            shuffle=True,
-            seed=ds_cfg.get("seed", 42) + rollout_epoch,
-        )
-        num_workers = int(ds_cfg.get("num_workers", 0))
-        loader_kwargs = dict(
-            dataset=file_data,
-            batch_size=batch_size,
-            drop_last=False,
-            num_workers=num_workers,
-            pin_memory=(device.type == "cuda"),
-        )
-        if num_workers > 0:
-            loader_kwargs["worker_init_fn"] = worker_init_fn
-
-        data_loader = DataLoader(**loader_kwargs)
-        pb = tqdm(total=save_every, desc=f"ONLINE-PPO-E{epoch_idx}", initial=steps % save_every)
-
-        for batch in data_loader:
+    try:
+        while True:
             if max_train_steps > 0 and steps >= max_train_steps:
                 break
-            obs, actions, masks, returns, dup_diffs, behavior_log_probs = batch
-            if obs.shape[0] < 2:
+            epoch_idx += 1
+            rollout_epoch += 1
+            reset_shared_stats(shared_stats)
+            if in_process:
+                sp_stat, file_list = train_player.train_play(brain, policy_net, device)
+                brain.train()
+                policy_net.train()
+                value_net.train()
+                logging.info(f"[SELF-PLAY epoch {epoch_idx}] {sp_stat.summary_str()}")
+                writer.add_scalar("self_play/avg_score", sp_stat.avg_score, steps)
+                writer.add_scalar("self_play/pair_win_rate", sp_stat.pair_win_rate, steps)
+            else:
+                dirname = drain_remote(remote)
+                file_list = sorted(os.path.join(dirname, p) for p in os.listdir(dirname))
+                logging.info(f"[DRAIN epoch {epoch_idx}] drained {len(file_list)} rollout shards")
+
+            if not file_list:
                 continue
-            obs = obs.to(dtype=torch.float32, device=device, non_blocking=True)
-            actions = actions.to(dtype=torch.int64, device=device, non_blocking=True)
-            masks = masks.to(dtype=torch.bool, device=device, non_blocking=True)
-            returns = returns.to(dtype=torch.float32, device=device, non_blocking=True)
-            dup_diffs = dup_diffs.to(dtype=torch.float32, device=device, non_blocking=True)
-            old_log_prob = behavior_log_probs.to(dtype=torch.float32, device=device, non_blocking=True)
-            assert masks[torch.arange(obs.shape[0], device=device), actions].all()
-            assert torch.isfinite(old_log_prob).all() and (old_log_prob <= 1e-5).all()
 
-            with torch.autocast(device.type, enabled=enable_amp):
-                phi = brain(obs)
-                logits = policy_net.forward_logits(phi, masks)
-                v_in = phi.detach() if detach_value_backbone else phi
-                v_pred = value_net(v_in)
+            file_data = LaiziFileDatasetsIter(
+                file_list,
+                skip_single_action=ds_cfg.get("skip_single_action", True),
+                file_batch_size=max(1, len(file_list)),
+                reserve_ratio=0.0,
+                shuffle_buffer_size=ds_cfg.get("shuffle_buffer_size", 4096),
+                num_epochs=ds_cfg.get("num_epochs", 1),
+                enable_augmentation=ds_cfg.get("enable_augmentation", False),
+                augmented_first=ds_cfg.get("augmented_first", False),
+                shuffle=True,
+                seed=ds_cfg.get("seed", 42) + rollout_epoch,
+            )
+            num_workers = int(ds_cfg.get("num_workers", 0))
+            loader_kwargs = dict(
+                dataset=file_data,
+                batch_size=batch_size,
+                drop_last=False,
+                num_workers=num_workers,
+                pin_memory=(device.type == "cuda"),
+            )
+            if num_workers > 0:
+                loader_kwargs["worker_init_fn"] = worker_init_fn
 
-                if adv_mode == "duplicate_value":
-                    # dup_diffs = (R_chal - R_cham), while v_pred predicts E[R_chal | s]
-                    raw_adv = dup_diffs - 0.5 * v_pred.detach().float()
-                elif adv_mode == "value":
-                    raw_adv = returns - v_pred.detach().float()
-                elif adv_mode == "return":
-                    raw_adv = dup_diffs
-                else:
-                    raise ValueError(f"Unsupported online_advantage_mode: {adv_mode!r}")
+            data_loader = DataLoader(**loader_kwargs)
+            pb = tqdm(total=save_every, desc=f"ONLINE-PPO-E{epoch_idx}", initial=steps % save_every)
 
-                advantage = standardizer.update_and_standardize_tensor(raw_adv)
-
-                dist = Categorical(logits=logits.float())
-                new_log_prob = dist.log_prob(actions)
-                ratio = torch.clamp(new_log_prob - old_log_prob, -20.0, 20.0).exp()
-
-                loss1 = ratio * advantage
-                loss2 = torch.clamp(ratio, 1.0 - clip_ratio, 1.0 + clip_ratio) * advantage
-                min_loss = torch.min(loss1, loss2)
-                clip_loss = torch.where(
-                    advantage < 0,
-                    torch.max(min_loss, dual_clip * advantage),
-                    min_loss,
-                )
-                entropy = dist.entropy()
-                policy_loss = -(clip_loss + entropy_weight * entropy).mean()
-                value_loss = F.smooth_l1_loss(v_pred.float(), returns)
-                loss = policy_loss + value_coef * value_loss
-
-            scaler.scale(loss / opt_step_every).backward()
-
-            with torch.inference_mode():
-                stats["important_ratio"] += float(ratio.mean().item())
-                stats["entropy"] += float(entropy.mean().item())
-                stats["policy_loss"] += float(policy_loss.item())
-                stats["value_loss"] += float(value_loss.item())
-                stats["loss"] += float(loss.item())
-
-            steps += 1
-            saved_at_current_step = False
-            idx += 1
-            if idx % opt_step_every == 0:
-                if max_grad_norm > 0:
-                    scaler.unscale_(optimizer)
-                    params = chain.from_iterable(g["params"] for g in optimizer.param_groups)
-                    clip_grad_norm_(params, max_grad_norm)
-                scaler.step(optimizer)
-                scaler.update()
-                optimizer.zero_grad(set_to_none=True)
-            scheduler.step()
-            pb.update(1)
-
-            if not in_process and steps % submit_every == 0:
-                submit_param_remote(remote, brain, policy_net, value_net, is_idle=False)
-
-            if steps % save_every == 0:
-                pb.close()
-                for k in stats:
-                    writer.add_scalar(f"online/{k}", stats[k] / save_every, steps)
-                    stats[k] = 0.0
-                writer.add_scalar("online/lr", optimizer.param_groups[0]["lr"], steps)
-                writer.flush()
-                idx = 0
-
-                save_checkpoint()
-                logging.info(f"saved online checkpoint at step {steps:,} -> {state_file}")
-
-                if steps % test_every == 0:
-                    t_stat = test_player.test_play(test_games, brain, policy_net, device)
-                    brain.train()
-                    policy_net.train()
-                    value_net.train()
-                    logging.info(f"[TEST step {steps:,}] {t_stat.summary_str()}")
-                    writer.add_scalar("test_play/avg_score", t_stat.avg_score, steps)
-                    writer.add_scalar("test_play/pair_win_rate", t_stat.pair_win_rate, steps)
-                    writer.flush()
-
-                    if t_stat.avg_score >= best_perf["avg_score"]:
-                        past = best_perf["avg_score"]
-                        best_perf["avg_score"] = t_stat.avg_score
-                        best_perf["pair_win_rate"] = t_stat.pair_win_rate
-                        save_checkpoint()
-                        shutil.copy(state_file, best_state_file)
-                        logging.info(
-                            f"new best online record: {past:+.3f} -> {t_stat.avg_score:+.3f} pt/g, "
-                            f"saved to {best_state_file}"
-                        )
-
+            for batch in data_loader:
                 if max_train_steps > 0 and steps >= max_train_steps:
                     break
-                pb = tqdm(total=save_every, desc=f"ONLINE-PPO-E{epoch_idx}")
+                obs, actions, masks, returns, dup_diffs, behavior_log_probs = batch
+                if obs.shape[0] < 2:
+                    continue
+                obs = obs.to(dtype=torch.float32, device=device, non_blocking=True)
+                actions = actions.to(dtype=torch.int64, device=device, non_blocking=True)
+                masks = masks.to(dtype=torch.bool, device=device, non_blocking=True)
+                returns = returns.to(dtype=torch.float32, device=device, non_blocking=True)
+                dup_diffs = dup_diffs.to(dtype=torch.float32, device=device, non_blocking=True)
+                old_log_prob = behavior_log_probs.to(dtype=torch.float32, device=device, non_blocking=True)
+                assert masks[torch.arange(obs.shape[0], device=device), actions].all()
+                assert torch.isfinite(old_log_prob).all() and (old_log_prob <= 1e-5).all()
 
-            if max_train_steps > 0 and steps >= max_train_steps:
-                pb.close()
-                if not saved_at_current_step:
+                with torch.autocast(device.type, enabled=enable_amp):
+                    phi = brain(obs)
+                    logits = policy_net.forward_logits(phi, masks)
+                    v_in = phi.detach() if detach_value_backbone else phi
+                    v_pred = value_net(v_in)
+
+                    if adv_mode == "duplicate_value":
+                        # Fit ValueHead to E[dup_diffs | s] so dup_diffs - V(s) is zero-mean without
+                        # double-subtracting initial-deal value.
+                        value_target = dup_diffs
+                        raw_adv = dup_diffs - v_pred.detach().float()
+                    elif adv_mode == "value":
+                        value_target = returns
+                        raw_adv = returns - v_pred.detach().float()
+                    elif adv_mode == "return":
+                        value_target = returns
+                        raw_adv = dup_diffs
+                    else:
+                        raise ValueError(f"Unsupported online_advantage_mode: {adv_mode!r}")
+
+                    # Track per-epoch raw_adv statistics for telemetry while using per-batch
+                    # standardization for PPO so baseline refreshes cannot poison the advantage mean.
+                    standardizer.update_and_standardize_tensor(raw_adv)
+                    adv_mean = raw_adv.mean()
+                    adv_std = raw_adv.std(unbiased=False).clamp_min(1e-6)
+                    advantage = (raw_adv - adv_mean) / adv_std
+
+                    dist = Categorical(logits=logits.float())
+                    new_log_prob = dist.log_prob(actions)
+                    ratio = torch.clamp(new_log_prob - old_log_prob, -20.0, 20.0).exp()
+
+                    loss1 = ratio * advantage
+                    loss2 = torch.clamp(ratio, 1.0 - clip_ratio, 1.0 + clip_ratio) * advantage
+                    min_loss = torch.min(loss1, loss2)
+                    clip_loss = torch.where(
+                        advantage < 0,
+                        torch.max(min_loss, dual_clip * advantage),
+                        min_loss,
+                    )
+                    entropy = dist.entropy()
+                    policy_loss = -(clip_loss + entropy_weight * entropy).mean()
+                    value_loss = F.smooth_l1_loss(v_pred.float(), value_target)
+                    loss = policy_loss + value_coef * value_loss
+
+                scaler.scale(loss / opt_step_every).backward()
+
+                with torch.inference_mode():
+                    stats["important_ratio"] += float(ratio.mean().item())
+                    stats["entropy"] += float(entropy.mean().item())
+                    stats["policy_loss"] += float(policy_loss.item())
+                    stats["value_loss"] += float(value_loss.item())
+                    stats["loss"] += float(loss.item())
+
+                steps += 1
+                saved_at_current_step = False
+                accum_steps += 1
+                stats_batches += 1
+                if accum_steps >= opt_step_every:
+                    flush_optimizer(1.0)
+                pb.update(1)
+
+                if not in_process and steps % submit_every == 0:
+                    if accum_steps > 0:
+                        flush_optimizer(float(opt_step_every) / float(accum_steps))
+                    submit_param_remote(remote, brain, policy_net, value_net, is_idle=False)
+
+                if steps % save_every == 0:
+                    pb.close()
+                    denom = max(1, stats_batches)
+                    for k in stats:
+                        writer.add_scalar(f"online/{k}", stats[k] / denom, steps)
+                        stats[k] = 0.0
+                    stats_batches = 0
+                    writer.add_scalar("online/lr", optimizer.param_groups[0]["lr"], steps)
+                    writer.flush()
+
+                    save_checkpoint()
+                    logging.info(f"saved online checkpoint at step {steps:,} -> {state_file}")
+
+                    if steps % test_every == 0:
+                        t_stat = test_player.test_play(test_games, brain, policy_net, device)
+                        brain.train()
+                        policy_net.train()
+                        value_net.train()
+                        logging.info(f"[TEST step {steps:,}] {t_stat.summary_str()}")
+                        writer.add_scalar("test_play/avg_score", t_stat.avg_score, steps)
+                        writer.add_scalar("test_play/pair_win_rate", t_stat.pair_win_rate, steps)
+                        writer.flush()
+
+                        if t_stat.avg_score >= best_perf["avg_score"]:
+                            past = best_perf["avg_score"]
+                            best_perf["avg_score"] = t_stat.avg_score
+                            best_perf["pair_win_rate"] = t_stat.pair_win_rate
+                            save_checkpoint()
+                            atomic_copy_file(state_file, best_state_file)
+                            logging.info(
+                                f"new best online record: {past:+.3f} -> {t_stat.avg_score:+.3f} pt/g, "
+                                f"saved to {best_state_file}"
+                            )
+
+                    if max_train_steps > 0 and steps >= max_train_steps:
+                        break
+                    pb = tqdm(total=save_every, desc=f"ONLINE-PPO-E{epoch_idx}")
+
+                if max_train_steps > 0 and steps >= max_train_steps:
+                    pb.close()
+                    if not saved_at_current_step:
+                        save_checkpoint()
+                    break
+
+            pb.close()
+            if accum_steps > 0:
+                flush_optimizer(float(opt_step_every) / float(accum_steps))
+            if not in_process:
+                submit_param_remote(remote, brain, policy_net, value_net, is_idle=True)
+
+            gc.collect()
+            if (max_epochs > 0 and epoch_idx >= max_epochs) or (
+                max_train_steps > 0 and steps >= max_train_steps
+            ):
+                if steps > 0 and not saved_at_current_step:
                     save_checkpoint()
                 break
+    finally:
+        if train_player is not None:
+            train_player.cleanup()
+        writer.close()
 
-        pb.close()
-        if not in_process:
-            submit_param_remote(remote, brain, policy_net, value_net, is_idle=True)
-
-        gc.collect()
-        if (max_epochs > 0 and epoch_idx >= max_epochs) or (
-            max_train_steps > 0 and steps >= max_train_steps
-        ):
-            if steps > 0 and not saved_at_current_step:
-                save_checkpoint()
-            break
-
-    writer.close()
     return {"steps": steps, "epochs": epoch_idx, "state_file": state_file}
 
 

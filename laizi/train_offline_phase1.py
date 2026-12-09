@@ -23,7 +23,14 @@ from torch.utils.data import DataLoader
 from torch.utils.tensorboard import SummaryWriter
 
 import laizi.prelude  # noqa: F401
-from laizi.common import build_optimizer_param_groups, parameter_count, resolve_device, tqdm
+from laizi.common import (
+    atomic_copy_file,
+    atomic_torch_save,
+    build_optimizer_param_groups,
+    parameter_count,
+    resolve_device,
+    tqdm,
+)
 from laizi.config import get_config_path, load_toml
 from laizi.consts import obs_shape
 from laizi.dataset import LaiziFileDatasetsIter, build_or_load_file_index, worker_init_fn
@@ -225,7 +232,8 @@ def train(cfg: Optional[dict] = None) -> dict:
         "loss": 0.0,
         "top1_acc": 0.0,
     }
-    idx = 0
+    stats_batches = 0
+    accum_steps = 0
     max_grad_norm = float(optim_cfg.get("max_grad_norm", 0.0))
 
     ds_seed = int(ds_cfg.get("seed", 42))
@@ -306,8 +314,30 @@ def train(cfg: Optional[dict] = None) -> dict:
             "augmented_first": aug_first,
         }
 
+    def flush_optimizer(scale_factor: float = 1.0) -> None:
+        nonlocal accum_steps
+        if accum_steps == 0:
+            return
+        if scale_factor != 1.0 or max_grad_norm > 0:
+            scaler.unscale_(optimizer)
+        if scale_factor != 1.0:
+            for g in optimizer.param_groups:
+                for p in g["params"]:
+                    if p.grad is not None:
+                        p.grad.mul_(scale_factor)
+        if max_grad_norm > 0:
+            params = chain.from_iterable(g["params"] for g in optimizer.param_groups)
+            clip_grad_norm_(params, max_grad_norm)
+        scaler.step(optimizer)
+        scaler.update()
+        optimizer.zero_grad(set_to_none=True)
+        scheduler.step()
+        accum_steps = 0
+
     def save_checkpoint() -> dict:
         nonlocal saved_at_current_step
+        if accum_steps > 0:
+            flush_optimizer(float(opt_step_every) / float(accum_steps))
         stats_dict = export_shared_stats_dict(shared_stats, writer=writer, steps=steps)
         ckpt = {
             "mortal": brain.state_dict(),
@@ -323,9 +353,9 @@ def train(cfg: Optional[dict] = None) -> dict:
             "shared_stats": stats_dict,
             "data_progress": current_data_progress(),
         }
-        torch.save(ckpt, state_file)
+        atomic_torch_save(ckpt, state_file)
         if not os.path.exists(best_state_file):
-            shutil.copy(state_file, best_state_file)
+            atomic_copy_file(state_file, best_state_file)
         saved_at_current_step = True
         return ckpt
 
@@ -395,16 +425,10 @@ def train(cfg: Optional[dict] = None) -> dict:
                 if k < watermark:
                     del chunk_sample_counts[k]
 
-        idx += 1
-        if idx % opt_step_every == 0:
-            if max_grad_norm > 0:
-                scaler.unscale_(optimizer)
-                params = chain.from_iterable(g["params"] for g in optimizer.param_groups)
-                clip_grad_norm_(params, max_grad_norm)
-            scaler.step(optimizer)
-            scaler.update()
-            optimizer.zero_grad(set_to_none=True)
-        scheduler.step()
+        accum_steps += 1
+        stats_batches += 1
+        if accum_steps >= opt_step_every:
+            flush_optimizer(1.0)
         pb.update(1)
 
         if steps % val_every == 0:
@@ -422,12 +446,13 @@ def train(cfg: Optional[dict] = None) -> dict:
 
         if steps % save_every == 0:
             pb.close()
+            denom = max(1, stats_batches)
             for k in stats:
-                writer.add_scalar(f"train/{k}", stats[k] / save_every, steps)
+                writer.add_scalar(f"train/{k}", stats[k] / denom, steps)
                 stats[k] = 0.0
+            stats_batches = 0
             writer.add_scalar("train/lr", optimizer.param_groups[0]["lr"], steps)
             writer.flush()
-            idx = 0
 
             save_checkpoint()
             logging.info(f"saved checkpoint at step {steps:,} -> {state_file}")
@@ -464,7 +489,7 @@ def train(cfg: Optional[dict] = None) -> dict:
                     best_perf["avg_score"] = stat.avg_score
                     best_perf["pair_win_rate"] = stat.pair_win_rate
                     save_checkpoint()
-                    shutil.copy(state_file, best_state_file)
+                    atomic_copy_file(state_file, best_state_file)
                     logging.info(
                         f"new best record: {past:+.3f} -> {stat.avg_score:+.3f} pt/g, "
                         f"saved to {best_state_file}"
@@ -483,6 +508,8 @@ def train(cfg: Optional[dict] = None) -> dict:
             break
 
     pb.close()
+    if accum_steps > 0:
+        flush_optimizer(float(opt_step_every) / float(accum_steps))
     if ran_batches and not hit_max_steps:
         watermark = (file_data.total_passes(), 0)
         chunk_sample_counts.clear()

@@ -58,7 +58,7 @@ value_coef = 0.5
 detach_value_backbone = false
 
 # Online PPO hyperparameters
-online_advantage_mode = 'duplicate_value'  # 'duplicate_value' | 'value' | 'return'
+online_advantage_mode = 'value'  # 'value' | 'duplicate_value' | 'return'
 entropy_weight = 1e-3
 clip_ratio = 0.2
 dual_clip = 3.0

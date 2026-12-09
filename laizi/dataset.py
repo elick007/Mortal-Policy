@@ -10,6 +10,7 @@ import numpy as np
 import torch
 from torch.utils.data import IterableDataset
 
+from laizi.common import atomic_torch_save
 from laizi.game.DEF import (
     SUIT_PERMUTATIONS,
     ActionLabelRange,
@@ -373,10 +374,7 @@ def build_or_load_file_index(dataset_cfg: dict) -> Tuple[List[str], List[str]]:
         train_files = files[val_count:]
 
     if file_index_path:
-        parent = os.path.dirname(os.path.abspath(file_index_path))
-        if parent:
-            os.makedirs(parent, exist_ok=True)
-        torch.save({"train_files": train_files, "val_files": val_files}, file_index_path)
+        atomic_torch_save({"train_files": train_files, "val_files": val_files}, file_index_path)
 
     return train_files, val_files
 

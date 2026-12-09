@@ -52,7 +52,7 @@ value_warmup_steps = 500
 value_coef = 0.5
 detach_value_backbone = false
 
-online_advantage_mode = 'duplicate_value'
+online_advantage_mode = 'value'
 entropy_weight = 1e-3
 clip_ratio = 0.2
 dual_clip = 3.0
